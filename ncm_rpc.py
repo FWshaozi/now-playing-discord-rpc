@@ -325,6 +325,7 @@ def main():
     lyric_sig = None         # 内置歌词源当前请求的歌曲签名（title|artist），避免重复入队
     lyric_loaded = False     # 当前 cached_lrc 是否已由内置源填充
     lyric_no_lyric = False   # 内置源/兜底已确认该首歌确实无歌词（用于区分“加载中”）
+    lyric_state_changed = False  # 歌词状态刚变化，需要强制重发一次卡片
     np_lyric_song_id = None  # hybrid 回落时，已向 /api/lyric 取过的歌曲 id
     expected_start_ts = 0
     cached_lrc = []
@@ -431,12 +432,14 @@ def main():
                                 cached_lrc = parse_lrc(builtin_lrc)
                                 lyric_loaded = True
                                 lyric_no_lyric = False
+                                lyric_state_changed = True
                                 print(f"[歌词] 已就绪: {title} - {author}")
                         elif builtin_done:
                             # 三个内置源都确认拿不到可用歌词（或纯音乐）
                             if not lyric_no_lyric:
                                 lyric_no_lyric = True
                                 cached_lrc = []
+                                lyric_state_changed = True
                                 print(f"[歌词] 内置源无可用歌词: {title} - {author}")
                                 # hybrid 模式：内置源全部失败才回退 Now Playing 接口
                                 if LYRIC_SOURCE_MODE == "hybrid" and song_id != np_lyric_song_id:
@@ -461,6 +464,7 @@ def main():
                             cached_lrc = []
                         # 旧逻辑下一次取到空即视为无歌词，保持原有悬停表现
                         lyric_no_lyric = not cached_lrc
+                        lyric_state_changed = True
                         lyric_song_id = song_id
 
                 now = int(time.time())
@@ -499,6 +503,7 @@ def main():
                     current_mode != "PLAYING"
                     or song_changed
                     or cover_mode != prev_cover_mode
+                    or lyric_state_changed
                     or abs(calc_start_ts - expected_start_ts) > 2
                 )
 
@@ -538,6 +543,7 @@ def main():
 
                     rpc_mgr.update(**payload)
                     last_card_payload = dict(payload)
+                    lyric_state_changed = False
 
                     if song_id != last_song_id or current_mode != "PLAYING":
                         print(f"[同步] 正在播放: {title} - {author}")
