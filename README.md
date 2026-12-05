@@ -1,60 +1,135 @@
 # Now Playing → Discord Rich Presence
 
-把 Now Playing（`http://localhost:9863`）的正在播放信息推送到 Discord 个人资料，
-支持网易云 / QQ / 酷狗 / 酷我 / 汽水 / 全民K歌 六个平台，按平台自动切换 Discord 应用。
+把 [Now Playing](https://github.com/Widdit/now-playing-service) 的正在播放信息推送到 Discord 个人资料：
+歌名、歌手、专辑封面、实时进度条，鼠标悬停封面还能看到滚动歌词。
 
-## 文件说明
+支持 **网易云音乐 / QQ音乐 / 酷狗音乐 / 酷我音乐 / 汽水音乐 / 全民K歌** 六个国内平台，
+会根据 Now Playing 当前检测的平台自动切换对应的 Discord Application。
+
+> **声明**：本项目是第三方工具，仅通过 Now Playing 提供的本地 API（`http://localhost:9863`）
+> 读取播放信息。项目与 Now Playing 作者无隶属关系，也未获官方背书；「Now Playing」名称与
+> 图标归其作者所有，本项目仅作描述性说明。
+
+## 特性
+
+- **多平台**：按平台自动切换 Discord 应用，状态栏能正确显示「正在听 网易云音乐 / QQ音乐 / …」
+- **进度条**：交给 Discord 自行渲染，无需高频刷新
+- **暂停不消失**：暂停时保留当前歌曲卡片，进度条冻结（而不是掉回「正在听 XXX」）
+- **切歌无空档**：一首歌结束到下一首开始之间保持上一首卡片，不闪现空状态
+- **封面容错**：新歌封面尚未就绪时先出卡片，几秒内自动补齐；超过时限则回退为应用图标，不会挂着上一首的错误封面
+- **内置歌词源**：不再依赖 Now Playing 的歌词接口，直接向网易云 / QQ 音乐 / LRCLIB 搜索取词，
+  彻底规避上游切歌瞬间 id 错位导致的「曲对词不对」
+- **无控制台运行**：提供隐藏窗口启动器，并自动把日志写入文件
+
+## 环境要求
+
+- Windows 10 / 11
+- Python 3.9+
+- Now Playing 正在运行（默认 `http://localhost:9863`）
+- Discord 桌面客户端已登录
+
+```bash
+pip install pypresence requests pycryptodome
+```
+
+> `pycryptodome` 仅用于网易云 EAPI 请求签名。缺少它时程序仍可运行，
+> 但网易云源会失效并自动降级到 QQ 音乐 / LRCLIB。
+
+## 歌词来源
+
+默认 `LYRIC_SOURCE_MODE = "builtin"`，由本工具自行搜索取词：
+
+| 顺序 | 数据源 | 说明 |
+|---|---|---|
+| 1 | 网易云音乐 | EAPI 免登录接口；周杰伦因版权原因自动改走 QQ |
+| 2 | QQ 音乐 | 搜索结果 + 明文 LRC 歌词接口（无需解密 QRC） |
+| 3 | LRCLIB | 开放接口，中文冷门歌曲覆盖有限，作为末位兜底 |
+
+关键设计：**只把 Now Playing 提供的歌名/歌手当作搜索关键词，绝不使用它返回的歌曲 id**，
+因为该 id 在切歌瞬间可能仍指向上一首歌。搜索结果必须通过相似度评分（标题 65% + 歌手 35%，阈值 85）
+才会被采用；宁可不显示歌词，也不硬选一首错歌。
+
+可选模式：
+
+- `builtin`（默认）：只用内置三源
+- `nowplaying`：沿用 Now Playing 的 `/api/lyric`（旧行为，可能受上游错位影响）
+- `hybrid`：内置优先，三源都确认失败时才回退 `/api/lyric`
+
+## Discord Application 配置
+
+Discord 状态栏里「正在听 XXX」的 XXX 来自 Application 的**名称**，无法动态修改，
+所以需要给每个平台各建一个 Application：
+
+1. 打开 [Discord Developer Portal](https://discord.com/developers/applications)，点击 **New Application**；
+2. 名称填你想显示的平台名（例如 `网易云音乐`、`QQ音乐`），可顺便在 **General Information** 上传图标；
+3. 复制 **Application ID**，填入 `ncm_rpc.py` 顶部 `PLATFORM_CLIENT_IDS` 对应的位置：
+   ```python
+   PLATFORM_CLIENT_IDS = {
+       "netease": "你的网易云应用ID",
+       "qq":      "你的QQ音乐应用ID",
+       "kugou":   "你的酷狗应用ID",
+       "kuwo":    "你的酷我应用ID",
+       "soda":    "你的汽水应用ID",
+       "wesing":  "你的全民K歌应用ID",
+   }
+   DEFAULT_CLIENT_ID = "兜底应用ID"   # 未单独配置的平台会用它
+   ```
+4. 只配一个也可以：把 ID 填到 `DEFAULT_CLIENT_ID`，所有平台都会显示同一个名字。
+
+## 使用
 
 | 文件 | 作用 |
 |---|---|
-| `ncm_rpc.py` | 主程序（所有配置在文件顶部「配置区」） |
-| `start_ncm.vbs` | **静默启动**：隐藏窗口运行主程序，等待 20 秒让 Discord 和 Now Playing 就绪 |
+| `ncm_rpc.py` | 主程序 |
+| `lyric_provider.py` | 内置歌词源（网易云 / QQ / LRCLIB），可独立复用 |
+| `start_ncm.vbs` | 静默启动（隐藏窗口，等待 20 秒让 Discord / Now Playing 就绪，带单实例保护） |
 | `stop_ncm.cmd` | 停止正在运行的实例 |
-| `view_log.cmd` | 实时查看今日日志（Ctrl+C 退出） |
-| `install_autostart.vbs` | 安装开机自启（写入当前用户启动文件夹，**无需管理员**） |
+| `view_log.cmd` | 实时查看今日日志 |
+| `install_autostart.vbs` | 安装开机自启（写入当前用户启动文件夹，无需管理员） |
 | `uninstall_autostart.vbs` | 取消开机自启 |
-| `logs\` | 日志目录，按日期分文件：`ncm_rpc-YYYYMMDD.log` |
+| `logs/` | 日志目录（仅无控制台运行时生成），按日期分文件 |
+| `lyric_cache/` | 歌词磁盘缓存（自动创建，勿提交） |
 
-## 日常使用
+调试时也可以直接 `python ncm_rpc.py`，此时输出到控制台、不写日志文件。
 
-- 启动：双击 `start_ncm.vbs`
-- 停止：双击 `stop_ncm.cmd`
-- 排查问题：双击 `view_log.cmd`
+## 配置项
 
-手动调试时也可以直接用 `python ncm_rpc.py` 运行，此时日志输出到控制台，
-不会写入 `logs` 目录（无控制台运行时才写文件）。
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `BASE_URL` | `http://localhost:9863` | Now Playing 服务地址 |
+| `SHOW_LYRIC_ON_HOVER` | `True` | 悬停显示歌词；`False` 则显示专辑名 |
+| `NO_LYRIC_HOVER_TEXT` | `"纯音乐，请欣赏"` | 确认无歌词时的悬停文案；留空 `""` 则显示专辑名（歌词加载中不受影响） |
+| `LYRIC_SOURCE_MODE` | `"builtin"` | `builtin` / `nowplaying` / `hybrid` |
+| `LYRIC_CACHE_DIR` | `"lyric_cache"` | 歌词磁盘缓存目录 |
+| `LYRIC_DISK_CACHE` | `True` | 是否启用磁盘缓存 |
+| `LYRIC_NEGATIVE_TTL` | `1800` | “确认无歌词”的缓存有效期（秒） |
+| `LYRIC_REQUEST_TIMEOUT` | `(3, 8)` | 歌词请求（连接超时, 读取超时）秒 |
+| `COVER_WAIT_TIMEOUT_SEC` | `10` | 封面等待上限（秒），超时回退为应用图标 |
+| `FALLBACK_COVER_ASSET` | `""` | 可选：Art Assets 兜底大图名称，留空则只显示应用图标 |
+| `GAP_MAX_HOLD_SEC` | `1800` | 切歌空档最多保留上一首卡片多久（秒），`0` = 永不超时 |
+| `SWITCH_GRACE_SEC` | `3.0` | 状态检测防抖时间（秒） |
+| `POS_FREEZE_LIMIT` | `3` | 连续多少次播放位置不变才判定为真实暂停 |
+| `PLATFORM_REFRESH_SEC` | `30` | 轮询当前平台的间隔（秒） |
+| `ENABLE_FILE_LOG` | `True` | 无控制台运行时是否写日志 |
 
-## 开机自启
+## 已知限制
 
-双击 `install_autostart.vbs` 即可，会在
-`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` 下创建快捷方式，
-登录后约 20 秒自动启动。取消自启运行 `uninstall_autostart.vbs`。
+- 封面和歌曲信息由 Now Playing 提供，若上游在整首歌生命周期内都没取到封面，本工具只能回退为应用图标，无法凭空生成正确封面；
+- Discord 对 Rich Presence 更新有频率限制（约每 20 秒 5 次），歌词悬停的刷新频率受此约束；
+- 内置歌词源只处理标准 LRC；QQ 的逐字歌词（QRC）未解密移植，若某首歌只有逐字源则会降级到其他源；
+- 相似度匹配不做繁简转换，云端结果以简体为主，偶有繁体歌词仍可正常显示但不参与匹配归一化；
+- 外部歌词接口非官方接口，若平台调整可能失效；届时可切换 `LYRIC_SOURCE_MODE = "nowplaying"` 回退。
 
-> 想改用「任务计划程序」也可以（支持失败重启、更抗清理），但创建登录触发器
-> **需要管理员权限**：
-> ```
-> schtasks /Create /TN "NowPlaying Discord RPC" /SC ONLOGON /RL HIGHEST ^
->          /TR "wscript.exe \"D:\文档\ncm_rpc\start_ncm.vbs\"" /F
-> ```
-> 注意：**不要**做成 Windows 服务——服务运行在 Session 0，无法连接 Discord 的
-> 用户会话 IPC 管道。
+## 致谢
 
-## 主要配置（`ncm_rpc.py` 顶部）
+- [Widdit/now-playing-service](https://github.com/Widdit/now-playing-service) — 提供歌曲信息与歌词 API
+- [Widdit/now-playing-frontend](https://github.com/Widdit/now-playing-frontend) — Now Playing 前端
+- [WXRIW/Lyricify-Lyrics-Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper) — 网易云 EAPI 签名算法原始实现（Apache-2.0）
+- [LRCLIB](https://lrclib.net) — 开放歌词接口
+- [pypresence](https://github.com/qwertyquerty/pypresence) — Discord IPC 封装
 
-| 配置项 | 说明 |
-|---|---|
-| `PLATFORM_CLIENT_IDS` | 各平台对应的 Discord Application ID，决定状态栏显示「正在听 XXX」 |
-| `SHOW_LYRIC_ON_HOVER` | 悬停封面时显示实时歌词还是专辑名 |
-| `COVER_WAIT_TIMEOUT_SEC` | 封面等待上限（秒），超时回退为应用图标，避免错误封面久留 |
-| `FALLBACK_COVER_ASSET` | 可选：Art Assets 兜底大图名称；留空则只显示应用图标 |
-| `GAP_MAX_HOLD_SEC` | 切歌空档最多保留上一首卡片多久（秒），`0` 表示永不超时 |
-| `SWITCH_GRACE_SEC` | 状态检测防抖时间（秒） |
-| `ENABLE_FILE_LOG` | 无控制台运行时是否写日志文件 |
+## 许可证
 
-## 依赖
-
-```
-pip install pypresence requests
-```
-
-当前机器上的依赖装在：`%LOCALAPPDATA%\Python\pythoncore-3.15-64`（Python 3.15）。
+本项目基于 [MIT License](LICENSE) 开源，可自由使用、修改与分发。
+`lyric_provider.py` 中移植的网易云 EAPI 签名算法源自 WXRIW/Lyricify-Lyrics-Helper（Apache-2.0）
+经 Widdit/now-playing-service 修改，文件内已保留原始署名。
