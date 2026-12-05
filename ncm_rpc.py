@@ -5,11 +5,27 @@ import time
 import requests
 from pypresence import Presence
 
+try:
+    from lyric_provider import LyricProvider
+    LYRIC_PROVIDER_IMPORT_ERROR = ""
+except Exception as _e:  # 模块缺失/依赖异常时不让整个脚本崩溃，运行时再降级
+    LyricProvider = None
+    LYRIC_PROVIDER_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
+
 # ==================== 配置区 ====================
 BASE_URL = "http://localhost:9863"
 SHOW_LYRIC_ON_HOVER = True   # True: 悬停封面显示实时歌词; False: 显示专辑名
 NO_LYRIC_HOVER_TEXT = "纯音乐，请欣赏"  # 歌词功能开启但该歌曲无歌词时的悬停文案；留空 "" 则回退显示专辑名
+# 歌词来源：builtin=内置网易云/QQ/LRCLIB 独立搜索（默认，规避 Now Playing 切歌错位）；
+#           nowplaying=沿用 /api/lyric 旧逻辑；hybrid=内置优先，全部失败时回退 /api/lyric
+LYRIC_SOURCE_MODE = "builtin"
+LYRIC_CACHE_DIR = "lyric_cache"   # 磁盘歌词缓存目录（相对于脚本所在目录）
+LYRIC_NEGATIVE_TTL = 1800         # “无歌词”负面缓存有效期（秒），期内不重复请求
+LYRIC_REQUEST_TIMEOUT = (3, 8)    # 歌词请求的（连接超时, 读取超时）秒
+LYRIC_DISK_CACHE = True           # 是否启用磁盘缓存
 SWITCH_GRACE_SEC = 3.0       # 切歌/状态检测防抖缓冲时间（秒），缓冲期内的状态波动直接忽略
+POS_HISTORY_MAX = 6          # 播放位置滑动窗口大小（约覆盖 6 个轮询周期），用于推断真实播放/暂停
+POS_FREEZE_LIMIT = 3         # 连续多少次位置不变才认定为真实暂停（更短的冻结视为音量0等抖动，继续当播放）
 GAP_MAX_HOLD_SEC = 1800      # 切歌空档最多保留上一首卡片多久（秒），超时降级为仅显示应用名；0 = 永不超时
 PLATFORM_REFRESH_SEC = 30    # 轮询 /api/settings/general 检测当前平台的间隔（秒）
 COVER_WAIT_TIMEOUT_SEC = 10  # 新歌封面等待时限（秒）：超时仍未就绪就回退为默认图标，避免错误封面久留
@@ -169,6 +185,51 @@ def cover_is_usable(cover: str, prev_cover: str, prev_album: str, album: str) ->
     return True
 
 
+def infer_playing(history, song_id, pos_sec, raw_paused):
+    """根据播放位置历史推断“是否真的在播放”。
+
+    背景：应用内音量为 0 时，Now Playing 后端的 isPaused 会在 true/false 间反复横跳，
+    且会连续 2-3 轮冻结 seekbar 位置后又恢复走动（实测同歌 vol=0：pos 14 冻 3 轮后继续涨到 18）。
+    因此既不能盲信 isPaused，也不能只看相邻两轮，否则会把这种短暂冻结误判成暂停。
+    判定规则：
+      - 最近连续 POS_FREEZE_LIMIT 次采样位置完全相同，才认定为真实暂停；
+      - 否则只要窗口内出现过“位置增长”，就判在播放（容忍随后若干轮的位置冻结）；
+      - 切歌（song_id 变化）清空历史，样本不足时退回后端 isPaused。
+    返回 (是否播放, 更新后的历史)。
+    """
+    now = time.time()
+    # 只保留当前这首歌的历史，切歌即清空，避免把上一首末尾与新歌开头误判成倒退
+    history = [(sid, pos, ts) for (sid, pos, ts) in history if sid == song_id]
+    history.append((song_id, pos_sec, now))
+    if len(history) > POS_HISTORY_MAX:
+        history = history[-POS_HISTORY_MAX:]
+
+    if len(history) < 2:
+        # 样本不足时退回后端原始状态
+        return (not raw_paused), history
+
+    # 最近连续多少次采样位置冻在同一个值
+    freeze_count = 1
+    last_pos = history[-1][1]
+    for i in range(len(history) - 2, -1, -1):
+        if history[i][1] == last_pos:
+            freeze_count += 1
+        else:
+            break
+    if freeze_count >= POS_FREEZE_LIMIT:
+        return False, history
+
+    # 窗口内是否出现过位置增长（同一首歌、时间与位置都向后）
+    for i in range(1, len(history)):
+        _, prev_pos, prev_ts = history[i - 1]
+        _, cur_pos, cur_ts = history[i]
+        if cur_ts > prev_ts and cur_pos > prev_pos:
+            return True, history
+
+    # 尚未观察到增长、也没达到冻结阈值：信任后端原始状态
+    return (not raw_paused), history
+
+
 class RpcManager:
     """按平台管理 Discord Presence 连接，平台变化时热切换"""
 
@@ -236,12 +297,35 @@ def main():
 
     rpc_mgr = RpcManager(platform)
 
+    # 独立歌词提供器（网易云/QQ/LRCLIB 三源，异步工作线程，不阻塞主循环）
+    lyric_cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LYRIC_CACHE_DIR)
+    lyric_provider = None
+    if LYRIC_SOURCE_MODE in ("builtin", "hybrid"):
+        if LyricProvider is None:
+            print(f"[歌词] 歌词模块不可用（{LYRIC_PROVIDER_IMPORT_ERROR}），退回 Now Playing 接口")
+        else:
+            try:
+                lyric_provider = LyricProvider(
+                    cache_dir=lyric_cache_path,
+                    timeout=LYRIC_REQUEST_TIMEOUT,
+                    negative_ttl=LYRIC_NEGATIVE_TTL,
+                    disk_cache=LYRIC_DISK_CACHE,
+                )
+                print(f"[歌词] 已启用内置歌词源（模式: {LYRIC_SOURCE_MODE}）")
+            except Exception as e:
+                print(f"[歌词] 内置歌词源初始化失败，回退 Now Playing 接口: {e}")
+                lyric_provider = None
+
     # 状态记录：
     # 'NONE'(无状态/播放器关闭) | 'IDLE'(仅显示应用名) | 'PLAYING'(完整卡片+进度条)
     # 'PAUSED'(暂停：冻结的完整卡片) | 'GAP'(切歌空档：保留上一首冻结卡片)
     current_mode = "NONE"
     last_song_id = None
     lyric_song_id = None     # 当前 cached_lrc 所属歌曲的 id，与卡片状态解耦，防止暂停切歌后歌词不刷新
+    lyric_sig = None         # 内置歌词源当前请求的歌曲签名（title|artist），避免重复入队
+    lyric_loaded = False     # 当前 cached_lrc 是否已由内置源填充
+    lyric_no_lyric = False   # 内置源/兜底已确认该首歌确实无歌词（用于区分“加载中”）
+    np_lyric_song_id = None  # hybrid 回落时，已向 /api/lyric 取过的歌曲 id
     expected_start_ts = 0
     cached_lrc = []
     pause_since = None      # 进入暂停/切歌空档的时间戳（防抖用）
@@ -254,6 +338,7 @@ def main():
     cover_eval_song = None      # 已校验过封面的歌曲 id
     last_good_cover = ""        # 上一首确认可用的封面，用于识别残留
     last_album = ""             # 上一首专辑名，用于识别残留
+    pos_history = []            # 最近的 (song_id, pos_sec, wall_ts)，用于推断真实播放/暂停
 
     while True:
         try:
@@ -269,6 +354,7 @@ def main():
                         current_mode = "NONE"
                         last_song_id = None
                         lyric_song_id = None
+                        pos_history = []
                         pause_since = None
                         gap_since = None
                 last_platform_check = time.time()
@@ -280,6 +366,7 @@ def main():
                     current_mode = "NONE"
                     last_song_id = None
                     lyric_song_id = None
+                    pos_history = []
                     pause_since = None
                     gap_since = None
                     print("[状态] 播放器已关闭，清除 Discord 状态")
@@ -292,10 +379,14 @@ def main():
             track = resp.get("track", {})
 
             has_song = player.get("hasSong", False)
-            is_paused = player.get("isPaused", True)
+            raw_paused = player.get("isPaused", True)
             title = track.get("title", "")
-            # 不再要求 title 非空：空标题由 clamp_field 兜底，避免纯音乐/异常数据整张卡片发不出去
-            is_playing = has_song and (not is_paused)
+            song_id_now = str(track.get("id", ""))
+            pos_now = int(player.get("seekbarCurrentPosition", 0))
+            # 不盲信 isPaused：应用内音量为 0 时后端会误报暂停，改用播放位置是否走动判定
+            is_playing, pos_history = infer_playing(
+                pos_history, song_id_now, pos_now, raw_paused)
+            is_playing = is_playing and has_song
 
             # 3. 情况 A：正在播放歌曲
             if is_playing:
@@ -308,14 +399,69 @@ def main():
                 duration = int(track.get("duration", 0))
                 pos_sec = int(player.get("seekbarCurrentPosition", 0))
 
-                if song_id != lyric_song_id and SHOW_LYRIC_ON_HOVER:
-                    try:
-                        lrc_resp = requests.get(f"{BASE_URL}/api/lyric", timeout=2).json()
-                        cached_lrc = parse_lrc(lrc_resp.get("lrc", "")) if lrc_resp.get("hasLyric") else []
-                    except Exception:
-                        cached_lrc = []
-                    # 无论成功与否都标记，避免同一首歌反复请求；切歌后 lyric_song_id 变化会重新拉取
-                    lyric_song_id = song_id
+                if SHOW_LYRIC_ON_HOVER:
+                    if lyric_provider:
+                        # 内置歌词源：签名只依赖 title/author，与 Now Playing 可能错位的
+                        # id/专辑/时长彻底解耦，从根上避免“曲对词不对”。
+                        current_sig = LyricProvider.make_sig(title, author)
+                        if current_sig != lyric_sig:
+                            # 新歌（含暂停中切歌后恢复）：立即清空旧歌词并投递异步请求
+                            lyric_sig = current_sig
+                            cached_lrc = []
+                            lyric_loaded = False
+                            lyric_no_lyric = False
+                            lyric_provider.request(title, author)
+                        elif not lyric_loaded and not lyric_no_lyric:
+                            # 尚未就绪：允许重试（provider 内部按 retry_interval 限速）
+                            lyric_provider.request(title, author)
+
+                        builtin_lrc = None
+                        builtin_done = False
+                        try:
+                            rec = lyric_provider.cached_record(title, author)
+                            if rec:
+                                builtin_done = True
+                                if rec.get("lrc"):
+                                    builtin_lrc = rec["lrc"]
+                        except Exception as e:
+                            print(f"[歌词] 读取内置源结果异常: {e}")
+
+                        if builtin_lrc:
+                            if not lyric_loaded:
+                                cached_lrc = parse_lrc(builtin_lrc)
+                                lyric_loaded = True
+                                lyric_no_lyric = False
+                                print(f"[歌词] 已就绪: {title} - {author}")
+                        elif builtin_done:
+                            # 三个内置源都确认拿不到可用歌词（或纯音乐）
+                            if not lyric_no_lyric:
+                                lyric_no_lyric = True
+                                cached_lrc = []
+                                print(f"[歌词] 内置源无可用歌词: {title} - {author}")
+                                # hybrid 模式：内置源全部失败才回退 Now Playing 接口
+                                if LYRIC_SOURCE_MODE == "hybrid" and song_id != np_lyric_song_id:
+                                    try:
+                                        lrc_resp = requests.get(f"{BASE_URL}/api/lyric", timeout=2).json()
+                                        if lrc_resp.get("hasLyric"):
+                                            fallback = parse_lrc(lrc_resp.get("lrc", ""))
+                                            # 仅在确实解析出内容时采用，避免又拿到空/错词
+                                            if fallback:
+                                                cached_lrc = fallback
+                                                lyric_no_lyric = False
+                                                print(f"[歌词] 内置源失败，已回退 Now Playing 接口: {title}")
+                                    except Exception:
+                                        pass
+                                    np_lyric_song_id = song_id
+                    elif song_id != lyric_song_id:
+                        # nowplaying 模式：沿用 /api/lyric 旧逻辑（受上游错位影响）
+                        try:
+                            lrc_resp = requests.get(f"{BASE_URL}/api/lyric", timeout=2).json()
+                            cached_lrc = parse_lrc(lrc_resp.get("lrc", "")) if lrc_resp.get("hasLyric") else []
+                        except Exception:
+                            cached_lrc = []
+                        # 旧逻辑下一次取到空即视为无歌词，保持原有悬停表现
+                        lyric_no_lyric = not cached_lrc
+                        lyric_song_id = song_id
 
                 now = int(time.time())
                 calc_start_ts = now - pos_sec
@@ -366,8 +512,10 @@ def main():
                     lyric_line = get_current_lyric(cached_lrc, pos_ms)
                     if lyric_line:
                         hover_text = f"♪ {lyric_line}"
-                elif SHOW_LYRIC_ON_HOVER and not cached_lrc and NO_LYRIC_HOVER_TEXT.strip():
-                    # 无歌词（如纯音乐）：显示固定文案；配置留空则沿用专辑名
+                elif SHOW_LYRIC_ON_HOVER and not cached_lrc and lyric_no_lyric \
+                        and NO_LYRIC_HOVER_TEXT.strip():
+                    # 仅在“确认无歌词”（纯音乐/三源均无）时显示固定文案；
+                    # 歌词尚在加载时保持显示专辑名，避免短暂误报“纯音乐，请欣赏”
                     hover_text = NO_LYRIC_HOVER_TEXT.strip()
 
                 if need_update or (SHOW_LYRIC_ON_HOVER and cached_lrc):
@@ -465,6 +613,7 @@ def main():
                             current_mode = "IDLE"
                             last_song_id = None
                             lyric_song_id = None
+                            pos_history = []
                             gap_since = None
                             print("[状态] 空档超过保留时限，降级为仅显示播放器名称")
                     elif current_mode not in ("PLAYING", "PAUSED"):
@@ -474,6 +623,7 @@ def main():
                             current_mode = "IDLE"
                             last_song_id = None
                             lyric_song_id = None
+                            pos_history = []
                             print("[状态] 播放器已打开（空闲/待机），仅显示播放器名称")
 
         except requests.exceptions.RequestException:
@@ -485,6 +635,7 @@ def main():
                 current_mode = "NONE"
                 last_song_id = None
                 lyric_song_id = None
+                pos_history = []
                 pause_since = None
                 gap_since = None
             print("[等待] Now Playing 服务未响应，2秒后重试...")
@@ -493,6 +644,7 @@ def main():
             current_mode = "NONE"
             last_song_id = None
             lyric_song_id = None
+            pos_history = []
             pause_since = None
             gap_since = None
             rpc_mgr.reconnect()

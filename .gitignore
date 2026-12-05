@@ -9,6 +9,9 @@ venv/
 logs/
 *.log
 
+# 歌词磁盘缓存（含第三方歌词内容，仅供本地使用，不要提交）
+lyric_cache/
+
 # 编辑器 / 系统
 .vscode/
 .idea/
