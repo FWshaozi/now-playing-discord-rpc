@@ -12,6 +12,13 @@ except Exception as _e:  # 模块缺失/依赖异常时不让整个脚本崩溃�
     LyricProvider = None
     LYRIC_PROVIDER_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
+try:
+    from smtc_source import SmtcReader, WINRT_AVAILABLE, WINRT_IMPORT_ERROR
+except Exception as _e:  # 未安装 winrt 时退回 Now Playing 的进度
+    SmtcReader = None
+    WINRT_AVAILABLE = False
+    WINRT_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
+
 # ==================== 配置区 ====================
 BASE_URL = "http://localhost:9863"
 SHOW_LYRIC_ON_HOVER = True   # True: 悬停封面显示实时歌词; False: 显示专辑名
@@ -26,6 +33,11 @@ LYRIC_DISK_CACHE = True           # 是否启用磁盘缓存
 SWITCH_GRACE_SEC = 3.0       # 切歌/状态检测防抖缓冲时间（秒），缓冲期内的状态波动直接忽略
 POS_HISTORY_MAX = 6          # 播放位置滑动窗口大小（约覆盖 6 个轮询周期），用于推断真实播放/暂停
 POS_FREEZE_LIMIT = 3         # 连续多少次位置不变才认定为真实暂停（更短的冻结视为音量0等抖动，继续当播放）
+# 进度来源：auto=优先用 SMTC 真实进度、失败回退 Now Playing；smtc=只用 SMTC；nowplaying=只用 Now Playing
+POSITION_SOURCE = "auto"
+SMTC_REFRESH_SEC = 5.0       # 重新枚举 SMTC 会话的间隔（秒）
+SMTC_TITLE_MIN_SCORE = 70    # SMTC 会话歌名校验阈值，防止读到别的播放器/残留会话
+SMTC_MAX_EXTRAPOLATE_SEC = 5.0  # 位置外推上限（秒），超过认为 SMTC 已停止刷新
 GAP_MAX_HOLD_SEC = 1800      # 切歌空档最多保留上一首卡片多久（秒），超时降级为仅显示应用名；0 = 永不超时
 PLATFORM_REFRESH_SEC = 30    # 轮询 /api/settings/general 检测当前平台的间隔（秒）
 COVER_WAIT_TIMEOUT_SEC = 10  # 新歌封面等待时限（秒）：超时仍未就绪就回退为默认图标，避免错误封面久留
@@ -297,6 +309,23 @@ def main():
 
     rpc_mgr = RpcManager(platform)
 
+    # SMTC 精确进度（可选依赖 winrt；不可用时自动退回 Now Playing 的计时器）
+    smtc_reader = None
+    if POSITION_SOURCE in ("auto", "smtc"):
+        if SmtcReader is None or not WINRT_AVAILABLE:
+            print(f"[进度] SMTC 不可用（{WINRT_IMPORT_ERROR}），使用 Now Playing 的进度")
+        else:
+            try:
+                smtc_reader = SmtcReader(
+                    refresh_sec=SMTC_REFRESH_SEC,
+                    title_min_score=SMTC_TITLE_MIN_SCORE,
+                    max_extrapolate_sec=SMTC_MAX_EXTRAPOLATE_SEC,
+                )
+                print("[进度] 已启用 SMTC 精确进度")
+            except Exception as e:
+                print(f"[进度] SMTC 初始化失败，使用 Now Playing 的进度: {e}")
+                smtc_reader = None
+
     # 独立歌词提供器（网易云/QQ/LRCLIB 三源，异步工作线程，不阻塞主循环）
     lyric_cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LYRIC_CACHE_DIR)
     lyric_provider = None
@@ -327,6 +356,8 @@ def main():
     lyric_no_lyric = False   # 内置源/兜底已确认该首歌确实无歌词（用于区分“加载中”）
     lyric_state_changed = False  # 歌词状态刚变化，需要强制重发一次卡片
     np_lyric_song_id = None  # hybrid 回落时，已向 /api/lyric 取过的歌曲 id
+    smtc_logged_song = None  # 上一次打印进度偏差时的歌曲 id（避免刷屏）
+    smtc_logged_drift = 0    # 上一次打印时的偏差（毫秒）
     expected_start_ts = 0
     cached_lrc = []
     pause_since = None      # 进入暂停/切歌空档的时间戳（防抖用）
@@ -382,12 +413,34 @@ def main():
             has_song = player.get("hasSong", False)
             raw_paused = player.get("isPaused", True)
             title = track.get("title", "")
+            author = track.get("author", "")
             song_id_now = str(track.get("id", ""))
-            pos_now = int(player.get("seekbarCurrentPosition", 0))
+            np_pos = int(player.get("seekbarCurrentPosition", 0))
+            pos_now = np_pos
             # 不盲信 isPaused：应用内音量为 0 时后端会误报暂停，改用播放位置是否走动判定
             is_playing, pos_history = infer_playing(
-                pos_history, song_id_now, pos_now, raw_paused)
+                pos_history, song_id_now, np_pos, raw_paused)
             is_playing = is_playing and has_song
+
+            # ---- SMTC 精确位置：Now Playing 的计时器会漂移（实测差 12 秒），
+            # 由播放器上报的系统时间轴才是真实进度。失败则完全沿用上面的结果。
+            smtc_pos_ms = None
+            if smtc_reader is not None and has_song and title:
+                try:
+                    st = smtc_reader.get_state(platform, title, author)
+                except Exception:
+                    st = None
+                if st is not None and not st.stale:
+                    smtc_pos_ms = int(round(st.position * 1000))
+                    pos_now = int(st.position)
+                    is_playing = bool(st.playing) and has_song
+                    drift_ms = smtc_pos_ms - np_pos * 1000
+                    if song_id_now != smtc_logged_song or abs(drift_ms - smtc_logged_drift) >= 5000:
+                        smtc_logged_song = song_id_now
+                        smtc_logged_drift = drift_ms
+                        print(f"[进度] SMTC {st.position:8.2f}s | NP {np_pos:5d}s | "
+                              f"偏差 {drift_ms/1000:+.1f}s | {st.app} "
+                              f"{'播放中' if st.playing else '暂停'}")
 
             # 3. 情况 A：正在播放歌曲
             if is_playing:
@@ -398,7 +451,8 @@ def main():
                 album = track.get("album", "")
                 cover = track.get("cover", "")
                 duration = int(track.get("duration", 0))
-                pos_sec = int(player.get("seekbarCurrentPosition", 0))
+                # 优先用 SMTC 的真实进度；拿不到时退回 Now Playing 的计时器
+                pos_sec = pos_now
 
                 if SHOW_LYRIC_ON_HOVER:
                     if lyric_provider:
@@ -509,11 +563,15 @@ def main():
 
                 hover_text = album
                 if SHOW_LYRIC_ON_HOVER and cached_lrc:
-                    try:
-                        prog_resp = requests.get(f"{BASE_URL}/api/query/progress", timeout=1).json()
-                        pos_ms = int(prog_resp.get("progress", pos_sec * 1000))
-                    except Exception:
-                        pos_ms = pos_sec * 1000
+                    if smtc_pos_ms is not None:
+                        # SMTC 的位置已外推到现在，毫秒级精度，直接用于匹配歌词行
+                        pos_ms = smtc_pos_ms
+                    else:
+                        try:
+                            prog_resp = requests.get(f"{BASE_URL}/api/query/progress", timeout=1).json()
+                            pos_ms = int(prog_resp.get("progress", pos_sec * 1000))
+                        except Exception:
+                            pos_ms = pos_sec * 1000
                     lyric_line = get_current_lyric(cached_lrc, pos_ms)
                     if lyric_line:
                         hover_text = f"♪ {lyric_line}"

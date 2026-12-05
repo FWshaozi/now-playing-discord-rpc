@@ -19,6 +19,8 @@
 - **封面容错**：新歌封面尚未就绪时先出卡片，几秒内自动补齐；超过时限则回退为应用图标，不会挂着上一首的错误封面
 - **内置歌词源**：不再依赖 Now Playing 的歌词接口，直接向网易云 / QQ 音乐 / LRCLIB 搜索取词，
   彻底规避上游切歌瞬间 id 错位导致的「曲对词不对」
+- **SMTC 精确进度**：直接读取 Windows 系统媒体控件的时间轴，修正 Now Playing 计时器的漂移
+  （实测偏差可达 12 秒以上），进度条与歌词行都按真实位置显示
 - **无控制台运行**：提供隐藏窗口启动器，并自动把日志写入文件
 
 ## 环境要求
@@ -34,6 +36,45 @@ pip install pypresence requests pycryptodome
 
 > `pycryptodome` 仅用于网易云 EAPI 请求签名。缺少它时程序仍可运行，
 > 但网易云源会失效并自动降级到 QQ 音乐 / LRCLIB。
+
+### 可选：启用 SMTC 精确进度
+
+```bash
+pip install winrt-runtime winrt-Windows.Media.Control winrt-Windows.Media ^
+            winrt-Windows.Foundation winrt-Windows.Storage.Streams ^
+            winrt-Windows.Foundation.Collections
+```
+
+安装后程序会自动启用；未安装则完全回退到 Now Playing 的进度，行为与旧版一致。
+`winrt-runtime` 4.2.1 已提供 Python 3.11–3.15 的轮子。
+
+## 进度来源
+
+Now Playing 的 `seekbarCurrentPosition` 是它自己维护的计时器推算值，拖动进度条或
+暂停恢复后会漂移（本机实测与真实位置相差 12–13 秒），进而让 Discord 进度条和
+按进度匹配的歌词都不准。
+
+本工具可改为直接读取 Windows SMTC：
+
+| 来源 | 说明 |
+|---|---|
+| SMTC（优先） | 播放器上报的系统时间轴；播放中按 `last_updated_time` 外推到当前时刻，暂停时冻结 |
+| Now Playing（回退） | SMTC 未安装、未匹配到会话、或数据过期时使用 |
+
+会话匹配采用「平台进程名 + 歌名相似度」双重校验，避免读到浏览器或残留会话
+（例如网易云对应 `cloudmusic.exe`，校验不过就宁可不采信）。
+
+SMTC 的附加收益：`PLAYING/PAUSED` 由播放器直接上报，比 Now Playing 的 `isPaused`
+更可靠（后者在应用内音量为 0 时会乱跳）；专辑名也往往更准确。
+
+日志中会打印实际采用值与偏差：
+
+```
+[进度] SMTC   236.02s | NP   223s | 偏差 +13.0s | cloudmusic.exe 暂停
+```
+
+> 注意：网易云等播放器不通过 SMTC 上报总时长（恒为 0），因此进度条终点仍使用
+> Now Playing 的 `duration`。
 
 ## 歌词来源
 
@@ -82,6 +123,7 @@ Discord 状态栏里「正在听 XXX」的 XXX 来自 Application 的**名称**�
 |---|---|
 | `ncm_rpc.py` | 主程序 |
 | `lyric_provider.py` | 内置歌词源（网易云 / QQ / LRCLIB），可独立复用 |
+| `smtc_source.py` | SMTC 精确进度读取器（可选依赖 winrt），可独立复用 |
 | `start_ncm.vbs` | 静默启动（隐藏窗口，等待 20 秒让 Discord / Now Playing 就绪，带单实例保护） |
 | `stop_ncm.cmd` | 停止正在运行的实例 |
 | `view_log.cmd` | 实时查看今日日志 |
@@ -108,6 +150,10 @@ Discord 状态栏里「正在听 XXX」的 XXX 来自 Application 的**名称**�
 | `FALLBACK_COVER_ASSET` | `""` | 可选：Art Assets 兜底大图名称，留空则只显示应用图标 |
 | `GAP_MAX_HOLD_SEC` | `1800` | 切歌空档最多保留上一首卡片多久（秒），`0` = 永不超时 |
 | `SWITCH_GRACE_SEC` | `3.0` | 状态检测防抖时间（秒） |
+| `POSITION_SOURCE` | `"auto"` | `auto` 优先 SMTC、失败回退；`smtc` 只用 SMTC；`nowplaying` 关闭 SMTC |
+| `SMTC_REFRESH_SEC` | `5.0` | 重新枚举 SMTC 会话的间隔（秒） |
+| `SMTC_TITLE_MIN_SCORE` | `70` | SMTC 会话歌名校验阈值，防止读到别的播放器 |
+| `SMTC_MAX_EXTRAPOLATE_SEC` | `5.0` | 位置外推上限（秒），超过认为 SMTC 已停止刷新 |
 | `POS_FREEZE_LIMIT` | `3` | 连续多少次播放位置不变才判定为真实暂停 |
 | `PLATFORM_REFRESH_SEC` | `30` | 轮询当前平台的间隔（秒） |
 | `ENABLE_FILE_LOG` | `True` | 无控制台运行时是否写日志 |
@@ -118,7 +164,10 @@ Discord 状态栏里「正在听 XXX」的 XXX 来自 Application 的**名称**�
 - Discord 对 Rich Presence 更新有频率限制（约每 20 秒 5 次），歌词悬停的刷新频率受此约束；
 - 内置歌词源只处理标准 LRC；QQ 的逐字歌词（QRC）未解密移植，若某首歌只有逐字源则会降级到其他源；
 - 相似度匹配不做繁简转换，云端结果以简体为主，偶有繁体歌词仍可正常显示但不参与匹配归一化；
-- 外部歌词接口非官方接口，若平台调整可能失效；届时可切换 `LYRIC_SOURCE_MODE = "nowplaying"` 回退。
+- 外部歌词接口非官方接口，若平台调整可能失效；届时可切换 `LYRIC_SOURCE_MODE = "nowplaying"` 回退；
+- SMTC 依赖播放器自身是否上报时间轴：网易云需借助 InfLink 等插件恢复 SMTC 输出；
+  浏览器类播放器的 SMTC 位置更新稀疏，会被判为过期而回退到 Now Playing；
+- SMTC 不提供总时长（网易云恒为 0），进度条终点仍取 Now Playing 的 `duration`。
 
 ## 致谢
 
@@ -126,6 +175,7 @@ Discord 状态栏里「正在听 XXX」的 XXX 来自 Application 的**名称**�
 - [Widdit/now-playing-frontend](https://github.com/Widdit/now-playing-frontend) — Now Playing 前端
 - [WXRIW/Lyricify-Lyrics-Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper) — 网易云 EAPI 签名算法原始实现（Apache-2.0）
 - [LRCLIB](https://lrclib.net) — 开放歌词接口
+- [pywinrt](https://github.com/pywinrt/pywinrt) — Windows Runtime 的 Python 绑定（SMTC 读取）
 - [pypresence](https://github.com/qwertyquerty/pypresence) — Discord IPC 封装
 
 ## 许可证
