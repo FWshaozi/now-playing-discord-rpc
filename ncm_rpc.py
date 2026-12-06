@@ -250,14 +250,15 @@ def song_key(title: str, artist: str) -> str:
 
 
 def cover_is_usable(cover: str, prev_cover: str, prev_album: str, album: str,
-                    same_song: bool = False) -> bool:
+                    same_song: bool = False, same_id: bool = False,
+                    allow_reuse: bool = False) -> bool:
     """判断封面 URL 是否可用于展示。
 
     过滤四类无效封面：
       1. 空值或非 http(s) 地址；
       2. 超出 Discord 长度限制的地址；
       3. 后端兜底占位图（如 spotify_no_cover.jpg）；
-      4. 与上一首是同一张图，但专辑名不同或无法确认——说明是上一首残留。
+      4. 与上一首是同一张图，但无法确认它属于本曲——说明是上一首残留。
 
     same_song=True（同一首歌，按歌名+歌手判定）时跳过第 4 条：同一首歌内部
     专辑名可能在 SMTC 与 Now Playing 之间波动，封面相同是正常的。
@@ -265,8 +266,14 @@ def cover_is_usable(cover: str, prev_cover: str, prev_album: str, album: str,
     比较用的是 cover_identity() 归一化后的图片身份，因此 p1/p2/p3 这类
     CDN 主机轮换、以及 ?param=500y500 这类型参数不会造成漏判。
 
-    第 4 条在“专辑未知”时同样判为残留：既然无法确认这张图属于本曲，
-    就先不下发，交给多源补全去取一张明确的（补全失败则显示应用图标）。
+    第 4 条的三种情况（仅当歌名+歌手已变化时才会走到这里）：
+
+      allow_reuse=True   补全结果。它是按新歌的标题/歌手重新检索并打分得来的，
+                         图片相同说明“同专辑不同曲”，属于合法复用。
+      same_id=True       歌名变了但 id 没变 —— 上游切歌时只更新 title/author，
+                         专辑和封面仍是上一首的。此时专辑名也等于上一首，
+                         若不看 id 就会被误判成“同专辑复用”。直接判为残留。
+      其余               专辑名双方已知且相同 → 同专辑复用；否则判为残留。
     """
     if not cover or not isinstance(cover, str):
         return False
@@ -279,7 +286,10 @@ def cover_is_usable(cover: str, prev_cover: str, prev_album: str, album: str,
         return True
     prev_id = cover_identity(prev_cover)
     if prev_id and cover_identity(cover) == prev_id:
-        # 同一张图：只有专辑名双方都已知且相同，才认为是合法的“同专辑复用”
+        if allow_reuse:
+            return True
+        if same_id:
+            return False
         if album and prev_album and album == prev_album:
             return True
         return False
@@ -478,6 +488,7 @@ def main():
     cover_eval_song = None      # 已校验过封面的歌曲身份键（歌名+歌手，非 id）
     last_good_cover = ""        # 上一首确认可用的封面，用于识别残留
     last_good_key = None        # last_good_cover 所属的歌曲身份键（同曲内跳过残留判定）
+    last_good_id = None         # last_good_cover 所属的 NP id（用于识别“切歌但 id 未变”的陈旧数据）
     last_album = ""             # 上一首专辑名，用于识别残留
     pos_history = []            # 最近的 (song_id, pos_sec, wall_ts)，用于推断真实播放/暂停
 
@@ -588,17 +599,37 @@ def main():
                 is_new_song = (cur_key != cover_eval_song)
                 # 同一首歌内部（专辑名可能在 SMTC 与 NP 之间波动）跳过残留判定
                 cover_same_song = (cur_key == last_good_key)
+                # id 是否原地未动：切歌时 id 不更新 = 上游数据整体陈旧（含封面、专辑）
+                cover_same_id = bool(song_id) and (song_id == last_good_id)
+                # 专辑冲突探针：SMTC 与 Now Playing 都给出专辑名却互相矛盾时，
+                # NP 的封面多半属于它自己那份（陈旧的）专辑，不能再采信。
+                # 这一条在“刚启动、还没有上一首基线”时同样有效。
+                np_album_raw = track.get("album", "") or ""
+                album_conflict = bool(smtc_album) and bool(np_album_raw) and \
+                    _identity_norm(smtc_album) != _identity_norm(np_album_raw)
+                cover_from_enrichment = False
+                if album_conflict:
+
+                    def _np_cover_ok(c):
+                        return False       # 专辑冲突 → NP 的封面一律先不采信
+                else:
+                    def _np_cover_ok(c):
+                        return cover_is_usable(c, last_good_cover, last_album, album,
+                                               same_song=cover_same_song,
+                                               same_id=cover_same_id)
 
                 # 封面补全：NP 的封面是占位图/空/上一首残留时，向多源检索真实封面
-                if cover_provider is not None and not cover_is_usable(
-                        cover, last_good_cover, last_album, album,
-                        same_song=cover_same_song):
+                if cover_provider is not None and not _np_cover_ok(cover):
                     try:
                         rec = cover_provider.cached_record(title, author, platform)
                         if rec and rec.get("cover"):
+                            # 补全结果是按新歌标题/歌手重新检索的，允许与上一首同图
+                            # （同专辑不同曲），因此传 allow_reuse=True
                             if cover_is_usable(rec["cover"], last_good_cover, last_album,
-                                               album, same_song=cover_same_song):
+                                               album, same_song=cover_same_song,
+                                               same_id=cover_same_id, allow_reuse=True):
                                 cover = rec["cover"]
+                                cover_from_enrichment = True
                                 if not smtc_album and rec.get("album"):
                                     album = rec["album"]
                                 if not duration and rec.get("duration"):
@@ -611,10 +642,12 @@ def main():
 
                 # 换歌瞬间先撤下旧封面：在确认这张图属于新歌之前，一律不下发大图，
                 # 宁可短暂显示应用图标，也不要挂着上一首的封面。
-                if is_new_song and not cover_same_song:
+                if (is_new_song and not cover_same_song) or album_conflict:
                     if not cover_is_usable(cover, last_good_cover, last_album, album,
-                                           same_song=False):
+                                           same_song=False, same_id=cover_same_id,
+                                           allow_reuse=cover_from_enrichment):
                         cover = ""
+                        cover_from_enrichment = False
 
                 if SHOW_LYRIC_ON_HOVER:
                     if lyric_provider:
@@ -694,11 +727,13 @@ def main():
                     # 身份键是「歌名+歌手」，因此即使 NP 的 id 没更新也能识别换歌。
                     cover_eval_song = cur_key
                     if cover_is_usable(cover, last_good_cover, last_album, album,
-                                       same_song=False):
+                                       same_song=False, same_id=cover_same_id,
+                                       allow_reuse=cover_from_enrichment):
                         cover_mode = "ready"
                         cover_pending_since = None
                         last_good_cover = cover
                         last_good_key = cur_key
+                        last_good_id = song_id
                         last_album = album
                     else:
                         cover_mode = "waiting"
@@ -708,12 +743,14 @@ def main():
                     # waiting: 等 Now Playing 或补全结果；fallback: 超时后仍持续观察，
                     # 一旦补全结果迟到也应当补上（否则永远停在应用图标）
                     if cover_is_usable(cover, last_good_cover, last_album, album,
-                                       same_song=cover_same_song):
+                                       same_song=cover_same_song, same_id=cover_same_id,
+                                       allow_reuse=cover_from_enrichment):
                         recovered = (cover_mode == "fallback")
                         cover_mode = "ready"
                         cover_pending_since = None
                         last_good_cover = cover
                         last_good_key = cur_key
+                        last_good_id = song_id
                         last_album = album
                         print(f"[封面] {'补全后恢复封面' if recovered else '封面已补齐'}: {title}")
                     elif cover_mode == "waiting" and cover_pending_since \
@@ -725,7 +762,8 @@ def main():
                               f"（补全结果若迟到仍会自动补上）: {title}")
                 elif cover_mode == "ready" and not cover_is_usable(
                         cover, last_good_cover, last_album, album,
-                        same_song=cover_same_song):
+                        same_song=cover_same_song, same_id=cover_same_id,
+                        allow_reuse=cover_from_enrichment):
                     # 同一首歌里封面突然变得不可用（例如 NP 中途清空/换成占位图），
                     # 也应当撤回，避免把无效图继续挂在卡片上。
                     cover_mode = "waiting"
@@ -815,9 +853,14 @@ def main():
                         # 仅使用已确认可用的封面，避免把上一首的残留封面带上卡片
                         paused_cover = track.get("cover", "")
                         paused_same = (paused_key == last_good_key)
-                        if not cover_is_usable(paused_cover, last_good_cover,
-                                               last_album, paused_album,
-                                               same_song=paused_same):
+                        paused_same_id = bool(paused_song_id) and (paused_song_id == last_good_id)
+                        paused_from_rich = False
+                        # 专辑冲突：SMTC 与 NP 的专辑名互相矛盾 → NP 封面不可信
+                        _np_album = track.get("album", "") or ""
+                        paused_conflict = bool(smtc_album) and bool(_np_album) and                             _identity_norm(smtc_album) != _identity_norm(_np_album)
+                        if paused_conflict or not cover_is_usable(
+                                paused_cover, last_good_cover, last_album, paused_album,
+                                same_song=paused_same, same_id=paused_same_id):
                             paused_cover = ""
                         if not paused_cover and cover_provider is not None:
                             # NP 封面不可用：看看多源补全有没有结果
@@ -828,8 +871,13 @@ def main():
                                     paused_cand = rec["cover"]
                                     if cover_is_usable(paused_cand, last_good_cover,
                                                        last_album, paused_album,
-                                                       same_song=paused_same):
+                                                       same_song=paused_same,
+                                                       same_id=paused_same_id,
+                                                       allow_reuse=True):
                                         paused_cover = paused_cand
+                                        paused_from_rich = True
+                                        if not paused_album and rec.get("album"):
+                                            paused_album = rec["album"]
                                 elif rec is None:
                                     cover_provider.request(
                                         title, track.get("author", ""), platform)
@@ -848,6 +896,11 @@ def main():
                         last_card_payload = dict(payload)
                         last_song_id = paused_song_id
                         last_song_key = paused_key
+                        if paused_cover:
+                            last_good_cover = paused_cover
+                            last_good_key = paused_key
+                            last_good_id = paused_song_id
+                            last_album = paused_album
                         # 恢复播放时要按新歌重新校验封面，避免用错误的图
                         cover_eval_song = None
                         current_mode = "PAUSED"
