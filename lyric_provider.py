@@ -346,8 +346,28 @@ class NeteaseSource(BaseSource):
 class QQSource(BaseSource):
     name = "qq"
 
-    def search(self, title, artist):
-        keyword = f"{title} - {artist}" if artist else title
+    def _search_new(self, keyword):
+        body = {"comm": {"ct": 24, "cv": 0, "uin": "0"},
+                "req_1": {"method": "DoSearchForQQMusicDesktop",
+                          "module": "music.search.SearchCgiService",
+                          "param": {"search_type": 0, "query": keyword,
+                                    "page_num": 1, "num_per_page": 8}}}
+        resp = requests.post("https://u.y.qq.com/cgi-bin/musicu.fcg", json=body,
+                             headers={"User-Agent": QQ_UA, "Referer": "https://y.qq.com/"},
+                             timeout=self.timeout)
+        j = resp.json()
+        data = ((j.get("req_1") or {}).get("data") or {})
+        lst = (((data.get("body") or {}).get("song") or {}).get("list")) or []
+        out = []
+        for s in lst:
+            album = s.get("album") or {}
+            out.append((s.get("mid") or s.get("id") or "",
+                        s.get("title") or s.get("name") or "",
+                        " / ".join(x.get("name", "") for x in (s.get("singer") or [])),
+                        s.get("interval") or 0))
+        return out
+
+    def _search_old(self, keyword):
         params = {"ct": "24", "qqmusic_ver": "1298", "remoteplace": "txt.yqq.center",
                   "t": "0", "aggr": "1", "cr": "1", "catZhida": "1", "lossless": "0",
                   "flag_qc": "0", "p": "1", "n": "8", "w": keyword, "g_tk": "5381",
@@ -360,13 +380,56 @@ class QQSource(BaseSource):
         j = resp.json()
         lst = (((j.get("data") or {}).get("song") or {}).get("list")) or []
         out = []
-        for s in lst[:8]:
-            singer = " / ".join(x.get("name", "") for x in s.get("singer", []))
-            interval = s.get("interval", 0)
-            out.append(LyricCandidate(
-                self.name, str(s.get("songid")), s.get("songname", ""), singer,
-                int(interval) if interval else 0))
+        for s in lst:
+            out.append((str(s.get("songid")), s.get("songname", ""),
+                        " / ".join(x.get("name", "") for x in (s.get("singer") or [])),
+                        s.get("interval") or 0))
         return out
+
+    def _search_smartbox(self, keyword):
+        params = {"key": keyword, "format": "json", "inCharset": "utf8",
+                  "outCharset": "utf-8", "g_tk": "5381"}
+        resp = requests.get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg",
+                            params=params, headers={"User-Agent": QQ_UA,
+                                                    "Referer": "https://y.qq.com/"},
+                            timeout=self.timeout)
+        j = resp.json()
+        items = (((j.get("data") or {}).get("song") or {}).get("itemlist")) or []
+        out = []
+        for s in items:
+            out.append((str(s.get("id") or ""), s.get("name", ""),
+                        s.get("singer", ""), 0))
+        return out
+
+    def search(self, title, artist):
+        """三级兜底：新接口 → 旧接口 → smartbox。
+
+        任一接口拿到结果即返回；全部失败才抛出，让上层区分“网络故障”
+        （不写负面缓存、稍后重试）与“确实没有这首歌”。
+        """
+        keyword = f"{title} - {artist}" if artist else title
+        last_err = None
+        any_ok = False          # 是否至少有一个接口正常响应过（哪怕结果为空）
+        for fn in (self._search_new, self._search_old, self._search_smartbox):
+            try:
+                rows = fn(keyword)
+            except Exception as e:
+                last_err = e
+                continue
+            any_ok = True
+            if rows:
+                out = []
+                for sid, name, singer, interval in rows[:8]:
+                    if not sid:
+                        continue
+                    out.append(LyricCandidate(self.name, sid, name, singer,
+                                              int(interval) if interval else 0))
+                if out:
+                    return out
+        # 只有“所有接口都失败”才算网络故障；有接口正常返回空 = 确实搜不到
+        if not any_ok and last_err is not None:
+            raise RuntimeError(f"QQ 所有搜索接口均失败: {last_err}")
+        return []
 
     def fetch_lrc(self, candidate):
         params = {"musicid": candidate.song_id, "callback": "MusicJsonCallback_lrc",
