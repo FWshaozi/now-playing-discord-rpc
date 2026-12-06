@@ -47,7 +47,10 @@ SMTC_TITLE_MIN_SCORE = 70    # SMTC 会话歌名校验阈值，防止读到别�
 SMTC_MAX_EXTRAPOLATE_SEC = 5.0  # 位置外推上限（秒），超过认为 SMTC 已停止刷新
 # 封面补全：Now Playing 给的是占位图/空/残留时，自行到多平台检索真实封面
 COVER_ENRICH_ENABLED = True
-COVER_SOURCE_MODE = "auto"   # auto=多源择优（优先当前平台）; off=只用 Now Playing 的封面
+# "search" = 完全不采用 Now Playing 的封面，一律用自有源检索（最稳，推荐）
+# "auto"   = Now Playing 封面可用就用，不可用才检索
+# "off"    = 只用 Now Playing 的封面，不做任何检索
+COVER_SOURCE_MODE = "search"
 GAP_MAX_HOLD_SEC = 1800      # 切歌空档最多保留上一首卡片多久（秒），超时降级为仅显示应用名；0 = 永不超时
 PLATFORM_REFRESH_SEC = 30    # 轮询 /api/settings/general 检测当前平台的间隔（秒）
 COVER_WAIT_TIMEOUT_SEC = 10  # 新歌封面等待时限（秒）：超时仍未就绪就回退为默认图标，避免错误封面久留
@@ -438,7 +441,12 @@ def main():
                     timeout=LYRIC_REQUEST_TIMEOUT,
                     disk_cache=LYRIC_DISK_CACHE,
                 )
-                print("[封面] 已启用多源封面补全（网易云/QQ/酷我/iTunes）")
+                _mode_desc = {"search": "仅用自有源，不采用 Now Playing 的封面",
+                              "auto": "Now Playing 不可用时才检索",
+                              "off": "仅用 Now Playing 的封面"}
+                print(f"[封面] 已启用多源封面补全（网易云/QQ/酷我/iTunes）"
+                      f"｜模式: {COVER_SOURCE_MODE}"
+                      f"（{_mode_desc.get(COVER_SOURCE_MODE, COVER_SOURCE_MODE)}）")
             except Exception as e:
                 print(f"[封面] 封面模块初始化失败，只用 Now Playing 的封面: {e}")
                 cover_provider = None
@@ -592,6 +600,13 @@ def main():
                 duration = smtc_duration or int(track.get("duration", 0))
                 # 优先用 SMTC 的真实进度；拿不到时退回 Now Playing 的计时器
                 pos_sec = pos_now
+
+                # search 模式：彻底不采用 Now Playing 的封面。
+                # 上游在切歌时会把 id/专辑/封面一起留在上一首，且没有可靠办法
+                # 从字段层面分辨，因此改为只用我们自己的多源检索结果。
+                cover_ignores_np = (COVER_SOURCE_MODE == "search" and cover_provider is not None)
+                if cover_ignores_np:
+                    cover = ""
 
                 # 歌曲身份用「歌名+歌手」，不用 Now Playing 的 id：
                 # 切歌瞬间 NP 的 id/专辑/封面可能仍是上一首的，只有 title/author 可靠。
@@ -851,7 +866,11 @@ def main():
                             **extra_kwargs,
                         }
                         # 仅使用已确认可用的封面，避免把上一首的残留封面带上卡片
-                        paused_cover = track.get("cover", "")
+                        # search 模式：不采用 Now Playing 的封面，只用自有源
+                        if COVER_SOURCE_MODE == "search" and cover_provider is not None:
+                            paused_cover = ""
+                        else:
+                            paused_cover = track.get("cover", "")
                         paused_same = (paused_key == last_good_key)
                         paused_same_id = bool(paused_song_id) and (paused_song_id == last_good_id)
                         paused_from_rich = False
