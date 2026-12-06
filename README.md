@@ -21,6 +21,9 @@
 >
 > ♪ 我在这里等着你回来
 
+<img width="272" height="111" alt="image" src="https://github.com/user-attachments/assets/f1c7f2df-203a-4f31-8bd2-d3895f6ee253" />
+
+
 ## 特性
 
 - **六个平台自动切换** — 不用手动选，换播放器时 Discord 应用跟着换
