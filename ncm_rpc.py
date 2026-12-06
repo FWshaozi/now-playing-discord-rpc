@@ -183,6 +183,18 @@ def detect_platform() -> str:
     return ""
 
 
+def should_init_cover_provider(mode: str, enabled: bool = None) -> bool:
+    """是否需要初始化多源封面补全器。
+
+    单独抽出来是为了可被测试直接覆盖：曾经这里的判断只认 "auto"，
+    而默认值改成 "search" 之后补全器就再也不会初始化，search 模式静默失效、
+    又退回去用 Now Playing 那张可能错误的封面。
+    """
+    if enabled is None:
+        enabled = COVER_ENRICH_ENABLED
+    return bool(enabled) and mode in ("auto", "search")
+
+
 def resolve_client_id(platform: str) -> str:
     """根据平台返回对应的 Client ID，未配置则回退到默认应用"""
     cid = PLATFORM_CLIENT_IDS.get(platform, "")
@@ -430,7 +442,7 @@ def main():
 
     # 封面补全器（独立工作线程 + 独立缓存目录，不影响歌词链路）
     cover_provider = None
-    if COVER_ENRICH_ENABLED and COVER_SOURCE_MODE == "auto":
+    if should_init_cover_provider(COVER_SOURCE_MODE):
         if CoverProvider is None:
             print(f"[封面] 封面模块不可用（{COVER_PROVIDER_IMPORT_ERROR}），只用 Now Playing 的封面")
         else:
