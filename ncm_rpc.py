@@ -110,18 +110,39 @@ def setup_file_logging():
 
 
 def parse_lrc(lrc_text: str):
+    """解析 LRC 文本，返回按时间戳排序的 [(毫秒, 歌词)]。
+
+    一行可以带多个时间戳（重复段落的标准写法），例如：
+        [02:31.99][00:55.91]我们太倔强 连天都不忍 再反对
+    需要为每个时间戳各生成一条记录，并且只把最后一个时间戳之后的内容
+    当作歌词正文；否则第二个时间戳会残留在歌词里显示出来。
+    """
     if not lrc_text:
         return []
-    pattern = re.compile(r"\[(\d{2}):(\d{2})\.(\d{2,3})\](.*)")
+    tag_pattern = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
     lines = []
     for line in lrc_text.splitlines():
-        m = pattern.match(line.strip())
-        if m:
-            mins, secs, ms_str, text = m.groups()
-            text = text.strip()
-            if not text:
-                continue
-            ms = int(ms_str) * (10 if len(ms_str) == 2 else 1)
+        s = line.strip()
+        stamps = []
+        pos = 0
+        while True:
+            m = tag_pattern.match(s, pos)
+            if not m:
+                break
+            stamps.append(m)
+            pos = m.end()
+        if not stamps:
+            continue
+        text = s[pos:].strip()
+        if not text:
+            continue
+        for m in stamps:
+            mins, secs, frac = m.groups()
+            if frac:
+                # 2 位是百分之一秒，3 位是毫秒，1 位按十分之一秒处理
+                ms = int(frac) * (10 ** (3 - len(frac)))
+            else:
+                ms = 0
             total_ms = (int(mins) * 60 + int(secs)) * 1000 + ms
             lines.append((total_ms, text))
     lines.sort(key=lambda x: x[0])
